@@ -129,7 +129,9 @@ class Bar(rumps.App):
             m.add(rumps.separator)
             for i, l in enumerate(levels):
                 if l.get("retired"):
-                    state = "✓已到 · 移动止损参考"
+                    buf = float(load_json(HERE / "config.json", {}).get("trail_buffer_percent", 0.5)) * abs(t["lev"])
+                    stop = l["etf_target"] * (1 - buf / 100)
+                    state = f"✓已到 · 移动止损参考 {stop:.2f}（下方 {buf:g}%）"
                 elif l.get("first_done"):
                     state = "✓已到"
                 else:

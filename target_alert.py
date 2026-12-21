@@ -205,11 +205,19 @@ def add_level(sym: str, u_target: float, last_price=None):
         lvl = new_level(u_target, rec, last_price)
         rec["levels"].append(lvl)
         stop = reached[-1] if reached else None
+        stop_info = None
+        if stop:
+            s_etf, s_u, buf = stop_ref(stop, rec)
+            stop_info = {"u": stop["u_target"], "etf": stop["etf_target"],
+                         "stop_etf": s_etf, "stop_u": s_u, "buf": buf}
+            stop_info["locked"], stop_info["locked_ok"] = locked_advice(stop, rec)
+            stop_info["rr"] = reward_risk(stop, lvl["etf_target"], rec)
+            stop_info["verdict"] = overall_verdict(stop_info)
         return {
             "sym": rec.get("symbol", sym), "und": rec["underlying"], "lev": rec["lev"],
             "u_target": u_target, "etf_target": lvl["etf_target"], "already": lvl["first_done"],
             "price": last_price, "n": len(rec["levels"]),
-            "stop": {"u": stop["u_target"], "etf": stop["etf_target"]} if stop else None,
+            "stop": stop_info,
             "u_prev": rec["u_prev"], "etf_prev": rec["etf_prev"],
         }
     return modify_target(sym, fn)
@@ -224,6 +232,66 @@ def set_last_level(sym: str, u_target: float, last_price=None):
             rec["levels"][-1] = new_level(u_target, rec, last_price)
         return rec["levels"][-1]
     return modify_target(sym, fn)
+
+
+def stop_ref(level: dict, rec: dict):
+    """移动止损参考价：到过的目标对应的 ETF 价格，再往下留一点缓冲。
+    缓冲按正股算（默认 0.5%），再乘以杠杆倍数：2 倍 ETF 就是往下 1%，3 倍就是 1.5%。
+    不管做多还是做空正股，我们手里拿的都是 ETF 多头，所以止损一律在 ETF 价格下方。
+    返回 (ETF 止损价, 大约对应的正股价格, ETF 上的缓冲百分比)。"""
+    buf = float(cfg("trail_buffer_percent", 0.5)) * abs(rec["lev"])
+    etf = round(level["etf_target"] * (1 - buf / 100), 2)
+    u = rec["u_prev"] * (1 + (etf / rec["etf_prev"] - 1) / rec["lev"])
+    return etf, u, buf
+
+
+def locked_advice(level: dict, rec: dict):
+    """到了某个目标：移动止损能锁定多少利润？不到门槛（默认 1%）就建议在这里平仓。
+    返回 (文字, 是否值得继续拿) ；不知道入场价时返回 (None, None)。"""
+    avg = float(rec.get("avg") or 0)
+    if avg <= 0:
+        return None, None
+    stop_etf, _, _ = stop_ref(level, rec)
+    locked = (stop_etf / avg - 1) * 100
+    need = float(cfg("min_locked_profit_percent", 1.0))
+    if locked >= need:
+        return f"移动止损 {stop_etf:.2f} 可锁定 {locked:+.1f}%（入场 {avg:.2f}），可以挂止损看下一个目标", True
+    return f"移动止损 {stop_etf:.2f} 只能锁定 {locked:+.1f}%（入场 {avg:.2f}，不到 {need:g}%），建议在这里平仓", False
+
+
+def reward_risk(prev: dict, new_etf: float, rec: dict):
+    """等下一个目标值不值得：多赚（到下一个目标）÷ 少赚（回撤到移动止损）。"""
+    stop_etf, _, _ = stop_ref(prev, rec)
+    gain = new_etf - prev["etf_target"]
+    loss = prev["etf_target"] - stop_etf
+    if loss <= 0:
+        return None
+    ratio = gain / loss
+    need = float(cfg("min_reward_risk", 2.0))
+    if ratio >= need:
+        verdict, level = "值得等", "good"
+    elif ratio >= 1:
+        verdict, level = "一般，可以等但性价比不高", "ok"
+    else:
+        verdict, level = "不值得等", "bad"
+    return {"ratio": ratio, "gain_pct": gain / prev["etf_target"] * 100,
+            "loss_pct": loss / prev["etf_target"] * 100, "verdict": verdict, "level": level, "need": need}
+
+
+VERDICT = {"good": "🟢 值得等", "ok": "🟡 可以等", "bad": "🔴 不值得等"}
+
+
+def overall_verdict(stop_info: dict) -> str:
+    """把“能锁住多少利润”和“盈亏比”合成一个结论，取更差的那个。"""
+    order = ["bad", "ok", "good"]
+    levels = []
+    if stop_info.get("locked_ok") is not None:
+        levels.append("good" if stop_info["locked_ok"] else "bad")
+    if stop_info.get("rr"):
+        levels.append(stop_info["rr"]["level"])
+    if not levels:
+        return ""
+    return min(levels, key=order.index)
 
 
 def levels_text(rec: dict) -> str:
@@ -508,11 +576,21 @@ class Worker(threading.Thread):
         if not info:
             log(f"加目标失败：没有在盯 {key}")
             return
-        msg = f"{info['und']} 到 {u_target:g} → {info['sym']} 止盈价 {info['etf_target']:.2f}"
-        if info["stop"]:
-            msg += f"\n移动止损参考：{info['sym']} {info['stop']['etf']:.2f}（{info['und']} {info['stop']['u']:g}）"
-        log(f"目标{info['n']}：{msg.replace(chr(10), '，')}")
-        bark(f"{info['sym']} 新止盈价 {info['etf_target']:.2f}", msg)
+        st = info["stop"]
+        detail = f"{info['und']} 到 {u_target:g} → {info['sym']} 止盈价 {info['etf_target']:.2f}"
+        push = ""
+        if st:
+            detail += f"；移动止损 {st['stop_etf']:.2f}（第一目标 {st['etf']:.2f} 下方 {st['buf']:g}%，约 {info['und']} {st['stop_u']:.2f}）"
+            if st.get("locked"):
+                detail += f"；{st['locked']}"
+            if st.get("rr"):
+                rr = st["rr"]
+                detail += f"；盈亏比 {rr['ratio']:.1f}（多赚 +{rr['gain_pct']:.1f}% / 少赚 −{rr['loss_pct']:.1f}%）"
+            push = f"移动止损 {st['stop_etf']:.2f}"
+            if st.get("verdict"):
+                push += f"\n{VERDICT[st['verdict']]}"
+        log(f"目标{info['n']}：{detail}")
+        bark(f"{info['sym']} 新止盈价 {info['etf_target']:.2f}", push or detail)
         self.events.put(("added", info))
 
     async def on_buy(self, symbol: str, avg: float, qty: float):
@@ -577,7 +655,8 @@ class Worker(threading.Thread):
         q = await rh.get_quotes(self.rh, list(dict.fromkeys([sym, und])))
         rec = {"symbol": sym, "underlying": und, "lev": lev,
                "u_prev": rh.official_prev_close(q[und]),
-               "etf_prev": rh.official_prev_close(q[sym]), "avg": 0, "demo": True}
+               "etf_prev": rh.official_prev_close(q[sym]),
+               "avg": rh.latest_price(q[sym])[0] or 0, "demo": True}
         rec["levels"] = [new_level(u_target, rec)]
         set_target(sym + "-演示", rec)
         self.demo_target = u_target
@@ -696,13 +775,15 @@ class Worker(threading.Thread):
         label = f"目标{i + 1}" if n > 1 else ""
         title = f"🎯 {und} 到 {target:g} 了" + (f"（{label}）" if label else "")
         body = f"{sym} 止盈价 {l['etf_target']:.2f} · 现价 {price:.2f}\n点这条通知 = 我知道了"
+        advice, advice_ok = None, None      # 到价时只提醒，不给建议；建议在加下一个目标之后给
         aid = f"{key}-{i}-{int(time.time())}"
         self.alerts[aid] = {"key": key, "title": title, "body": body,
                             "started": time.time(), "next": 0}
         self.ntfy_since = int(time.time()) - 5
         log(f"强提醒：{title}（{sym} 止盈价 {l['etf_target']:.2f}）")
         self.events.put(("alert", {"id": aid, "key": key, "sym": sym, "und": und, "target": target,
-                                   "etf_target": l["etf_target"], "price": price, "label": label}))
+                                   "etf_target": l["etf_target"], "price": price, "label": label,
+                                   "advice": advice, "advice_ok": advice_ok}))
         self.repeat_strong_alerts()
 
     def repeat_strong_alerts(self):
@@ -941,8 +1022,13 @@ class App:
         f.pack(fill="both", expand=True)
         tk.Label(f, text=f"🎯 {d['und']} 到 {d['target']:g} 了" + (f"（{d['label']}）" if d['label'] else ""),
                  font=("Helvetica", 18, "bold"), fg="white", bg=bg).pack(anchor="w")
-        tk.Label(f, text=f"{d['sym']} 止盈价 {d['etf_target']:.2f} · 现价 {d['price']:.2f}",
-                 font=("Helvetica", 12), fg="white", bg=bg).pack(anchor="w", pady=(2, 8))
+        tk.Label(f, text=f"{d['sym']} 止盈价 {d['etf_target']:.2f}",
+                 font=("Helvetica", 13), fg="white", bg=bg).pack(anchor="w", pady=(2, 6))
+        if d.get("advice"):
+            box = tk.Frame(f, bg="white", padx=10, pady=4)
+            box.pack(anchor="w", pady=(0, 8))
+            tk.Label(box, text="🟢 可以继续拿" if d["advice_ok"] else "🔴 建议平仓",
+                     font=("Helvetica", 15, "bold"), fg="#222", bg="white").pack(anchor="w")
 
         def ack():
             self.worker.request(("ack",))
@@ -998,22 +1084,23 @@ class App:
     # ----- 加下一个目标：结果 -----
     def show_added(self, d: dict):
         sym, und = d["sym"], d["und"]
+        st = d.get("stop")
         f = self.new_window(f"{sym} 新止盈价", sound=False)
         self.label(f, f"{sym} 新止盈价  {d['etf_target']:.2f}", 18, bold=True)
-        self.label(f, f"目标{d['n']}：{und} 到 {d['u_target']:g} 时 · {lev_text(d['lev'])}", 11)
-        if d.get("stop"):
-            self.label(f, f"移动止损参考：{sym} {d['stop']['etf']:.2f}", 13, bold=True)
-            self.label(f, f"（{und} {d['stop']['u']:g}，已到达，不再提醒）", 10, color="gray")
+        self.label(f, f"{und} 到 {d['u_target']:g} 时 · 已复制", 11, color="gray")
+        if st:
+            self.label(f, f"移动止损  {st['stop_etf']:.2f}", 15, bold=True)
+            if st.get("verdict"):
+                self.label(f, VERDICT[st["verdict"]], 16, bold=True)
         if d.get("already"):
-            self.label(f, f"⚠️ {und} 现价已经过了 {d['u_target']:g}，确认没填反？（不会触发强提醒）", 11, color="#d33")
+            self.label(f, f"⚠️ {und} 已经过了 {d['u_target']:g}，确认没填反？", 11, color="#d33")
         self.copy(f"{d['etf_target']:.2f}")
-        self.label(f, "新止盈价已复制，可以直接改挂单", 10, color="gray")
         btns = ttk.Frame(f)
         btns.pack(fill="x", pady=(6, 0))
         ttk.Button(btns, text="关闭", command=self.close).pack(side="left")
-        if d.get("stop"):
+        if st:
             ttk.Button(btns, text="复制止损价",
-                       command=lambda: self.copy(f"{d['stop']['etf']:.2f}")).pack(side="left", padx=6)
+                       command=lambda: self.copy(f"{st['stop_etf']:.2f}")).pack(side="left", padx=6)
         self.win.bind("<Return>", lambda _: self.close())
         self.win.bind("<Escape>", lambda _: self.close())
 
@@ -1053,6 +1140,18 @@ class App:
         up = d.get("u_price")
         old = get_targets().get(sym)
 
+        if old and d.get("qty"):
+            # 加仓：入场价按加权平均更新
+            def upd(rec):
+                q0, q1 = float(rec.get("qty") or 0), float(d["qty"])
+                a0, a1 = float(rec.get("avg") or 0), float(d["avg"])
+                if q0 > 0 and a0 > 0:
+                    rec["avg"] = round((a0 * q0 + a1 * q1) / (q0 + q1), 4)
+                else:
+                    rec["avg"] = a1
+                rec["qty"] = q0 + q1
+            modify_target(sym, upd)
+
         if old and old["levels"] and old["levels"][-1]["u_target"] == u_target:
             etf_t = old["levels"][-1]["etf_target"]        # 加仓、目标没变：什么都不动
             already = False
@@ -1061,7 +1160,7 @@ class App:
             etf_t, already = lvl["etf_target"], lvl["first_done"]
         else:
             rec = {"underlying": und, "lev": lev, "u_prev": d["u_prev"], "etf_prev": d["etf_prev"],
-                   "avg": d["avg"], "close_date": d.get("etf_close_date")}
+                   "avg": d["avg"], "qty": d.get("qty", 0), "close_date": d.get("etf_close_date")}
             lvl = new_level(u_target, rec, up)
             rec["levels"] = [lvl]
             set_target(sym, rec)
@@ -1070,19 +1169,17 @@ class App:
         self.close()
         f = self.new_window(f"{sym} 止盈价", sound=False)
         self.label(f, f"{sym} 止盈价  {etf_t:.2f}", 18, bold=True)
-        self.label(f, f"{und} 到 {u_target:g} 时 · {lev_text(lev)}", 11)
-        self.label(f, f"基准昨收：{und} {d['u_prev']:.2f} / {sym} {d['etf_prev']:.2f}", 10, color="gray")
+        self.label(f, f"{und} 到 {u_target:g} 时 · 已复制", 11, color="gray")
 
         warnings = []
         if already:
-            warnings.append(f"{und} 现价 {up:.2f} 已经过了目标价，确认没填反？（这次不会触发强提醒）")
+            warnings.append(f"{und} 已经过了 {u_target:g}，确认没填反？")
         if d.get("u_close_date") and d.get("etf_close_date") and d["u_close_date"] != d["etf_close_date"]:
             warnings.append("两个昨收不是同一天的，结果可能不准")
         for w in warnings:
             self.label(f, "⚠️ " + w, 11, color="#d33")
 
         self.copy(f"{etf_t:.2f}")
-        self.label(f, f"价格已复制。开始盯 {und}，到 {u_target:g} 会提醒你", 10, color="gray")
 
         btns = ttk.Frame(f)
         btns.pack(fill="x", pady=(6, 0))
