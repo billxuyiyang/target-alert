@@ -25,6 +25,26 @@
     "CRCD": {
       "underlying": "CRCL",
       "leverage": -2
+    },
+    "ANTD": {
+      "underlying": "ANT",
+      "leverage": -2
+    },
+    "ANTZ": {
+      "underlying": "ANT",
+      "leverage": -2
+    },
+    "ANTQ": {
+      "underlying": "ANT",
+      "leverage": -2
+    },
+    "ANTT": {
+      "underlying": "ANT",
+      "leverage": 2
+    },
+    "ANTC": {
+      "underlying": "ANT",
+      "leverage": 2
     }
   },
   "keep_awake_pt": [

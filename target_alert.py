@@ -17,6 +17,7 @@ target_alert.py —— 杠杆 ETF 止盈提醒（主程序）
 手动运行：      python3 target_alert.py
 模拟买入：      python3 target_alert.py --test SNDQ
 演示提醒效果：  python3 target_alert.py --demo SNDQ 80
+测试自动识别：  python3 target_alert.py --identify ANTD ANTU NVDQ SNDK
 停止：          在终端按 Control + C
 """
 
@@ -119,6 +120,118 @@ def calc_etf_target(u_target: float, u_prev: float, etf_prev: float, lev: float)
     return etf_prev * (1 + lev * (u_target / u_prev - 1))
 
 
+def etf_price_for(u_target: float, rec: dict) -> float:
+    """实际挂单用的 ETF 止盈价 = 理论价 × 实时偏差。
+    理论价按昨收换算；实时偏差 = ETF 现价 ÷ 按正股现价算出的理论 ETF 价，
+    用来修正 ETF 的折价/溢价（比如新上市、规模小的 ETF 常常比理论价低一点）。"""
+    theo = calc_etf_target(u_target, rec["u_prev"], rec["etf_prev"], rec["lev"])
+    return theo * float(rec.get("adj") or 1.0)
+
+
+def live_adj(e_q: dict, u_q: dict, u_prev: float, etf_prev: float, lev: float):
+    """算实时偏差。两边成交时间差超过 60 秒、或偏差大于 5%（多半是数据问题）就返回 None。"""
+    pe, te = rh.latest_price(e_q or {})
+    pu, tu = rh.latest_price(u_q or {})
+    if not (pe and pu and te and tu and u_prev and etf_prev):
+        return None
+    if abs((te - tu).total_seconds()) > 60:
+        return None
+    theo = calc_etf_target(pu, u_prev, etf_prev, lev)
+    if theo <= 0:
+        return None
+    r = pe / theo
+    return r if abs(r - 1) <= 0.05 else None
+
+
+def adj_text(rec: dict) -> str:
+    a = float(rec.get("adj") or 1.0)
+    return "" if abs(a - 1) < 0.001 else f"已按实时偏差 {(a - 1) * 100:+.1f}% 修正"
+
+
+def sanity_problem(sym, und, lev, u_target, u_prev, etf_prev):
+    """换算结果明显不合理时返回原因（比如正股代码填成了 ETF 自己、目标价离昨收太远）。"""
+    if lev != 1 and und == sym:
+        return f"{sym} 对应的正股填成了它自己"
+    if not u_prev or not etf_prev:
+        return "查不到昨收价"
+    move = u_target / u_prev - 1
+    limit = float(cfg("max_target_move_percent", 40))
+    if abs(move) * 100 > limit:
+        return f"目标价 {u_target:g} 离 {und} 昨收 {u_prev:.2f} 有 {move * 100:+.0f}%，超过 {limit:g}%"
+    if calc_etf_target(u_target, u_prev, etf_prev, lev) <= 0:
+        return "算出来的 ETF 价格小于 0"
+    return None
+
+
+LEV_RE = re.compile(r"(\d(?:\.\d+)?)\s*[xX]\b")
+SHORT_WORDS = ("short", "bear", "inverse")
+FILLER = {"direxion", "daily", "tradr", "defiance", "proshares", "graniteshares", "leverage", "shares",
+          "t-rex", "rex", "target", "etf", "etfs", "trust", "fund", "long", "short", "bull", "bear",
+          "inverse", "leveraged", "ultra", "ultrashort", "ultrapro", "single", "stock", "the", "of", "on", "and",
+          "investor", "microsectors", "kraneshares", "tuttle", "capital", "management", "daily"}
+
+
+def find_items(res):
+    """不管搜索结果是什么结构，把里面所有 (代码, 名字) 挑出来。"""
+    out = []
+
+    def walk(o):
+        if isinstance(o, dict):
+            sym = o.get("symbol") or o.get("ticker")
+            name = o.get("name") or o.get("simple_name") or o.get("title") or o.get("description")
+            if isinstance(sym, str) and isinstance(name, str):
+                out.append((sym.upper(), name))
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+        elif isinstance(o, str) and o[:1] in "[{":
+            try:
+                walk(json.loads(o))
+            except Exception:
+                pass
+    walk(res)
+    return out
+
+
+def parse_etf_name(name: str, symbol: str):
+    """从 ETF 全称里读出：倍数（做空为负）、正股代码（如果写了）、公司名（如果没写代码）。
+    没有倍数 → 返回 (None, None, None)，说明是正股或普通 ETF。"""
+    words = re.findall(r"[A-Za-z][A-Za-z.&-]*", name)
+    low = [w.lower() for w in words]
+    m = LEV_RE.search(name)
+    if m:
+        lev = float(m.group(1))
+    elif "ultrapro" in low:               # ProShares 的叫法：UltraPro = 3 倍，Ultra / UltraShort = 2 倍
+        lev = 3.0
+    elif "ultra" in low or "ultrashort" in low:
+        lev = 2.0
+    else:
+        return None, None, None
+    if any(w in SHORT_WORDS or w == "ultrashort" for w in low):
+        lev = -lev
+    ticker = None
+    for w in words:
+        if re.fullmatch(r"[A-Z]{1,5}", w) and w not in ("ETF", "X", "II", "USD", "ADR") and w != symbol:
+            ticker = w
+            break
+    company = " ".join(w for w in words if w.lower() not in FILLER and not re.fullmatch(r"\d*[xX]", w))
+    return lev, ticker, company or None
+
+
+def pick_underlying(items, company: str, etf_symbol: str):
+    """从按公司名搜到的结果里挑正股：名字里有公司名、不是杠杆产品、也不是 ETF 自己。"""
+    key = company.split()[0].lower()
+    for sym, name in items:
+        n = name.lower()
+        if sym == etf_symbol or LEV_RE.search(name) or " etf" in n or "fund" in n or "ultra" in n:
+            continue
+        if key in n:
+            return sym
+    return None
+
+
 def touched(price: float, target: float, lev: float) -> bool:
     """做多：涨到目标价算到；做空：跌到目标价算到。"""
     return price >= target if lev > 0 else price <= target
@@ -139,7 +252,7 @@ _targets_lock = threading.Lock()
 def new_level(u_target: float, t: dict, last_price=None) -> dict:
     return {
         "u_target": u_target,
-        "etf_target": round(calc_etf_target(u_target, t["u_prev"], t["etf_prev"], t["lev"]), 2),
+        "etf_target": round(etf_price_for(u_target, t), 2),
         "first_done": bool(last_price) and touched(last_price, u_target, t["lev"]),
         "away": False, "last_soft": 0, "retired": False,
         "set_at": datetime.now().isoformat(timespec="seconds"),
@@ -424,6 +537,8 @@ class Worker(threading.Thread):
         self.seen = set()
         self.start_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         self.search_arg = None
+        self.adj_hist = {}
+        self.last_recal = {}
         self.alerts = {}                # 正在响的强提醒
         self.connected = False
         self.prices = {}
@@ -572,6 +687,13 @@ class Worker(threading.Thread):
         return self.prices.get(t["underlying"])
 
     def do_add(self, key: str, u_target: float):
+        t = get_targets().get(key)
+        if t:
+            problem = sanity_problem(t.get("symbol", key), t["underlying"], t["lev"], u_target, t["u_prev"], t["etf_prev"])
+            if problem:
+                log(f"加目标 {u_target:g} 没通过检查：{problem}")
+                mac_notify(f"{key} 没加上目标 {u_target:g}", problem)
+                return
         info = add_level(key, u_target, self.last_price(key))
         if not info:
             log(f"加目标失败：没有在盯 {key}")
@@ -596,9 +718,20 @@ class Worker(threading.Thread):
     async def on_buy(self, symbol: str, avg: float, qty: float):
         info = etf_info(symbol)
         if not info:
-            guess = await self.guess_etf(symbol)
-            self.events.put(("ask_etf", {"symbol": symbol, "avg": avg, "qty": qty, "guess": guess}))
-            return
+            # 第一次见到这个代码：自动识别 → 是正股就不管；是杠杆 ETF 就找到正股和多空
+            found = await self.identify(symbol)
+            if found and found.get("kind") == "stock":
+                log(f"{symbol} 是正股（{found.get('name', '')}），不用换算，不处理")
+                return
+            if found and found.get("underlying"):
+                learned = load_json(LEARNED_FILE, {})
+                learned[symbol] = {"underlying": found["underlying"], "leverage": found["lev"]}
+                save_json(LEARNED_FILE, learned)
+                log(f"自动识别：{symbol} = {found['underlying']} {lev_text(found['lev'])}（{found['name']}）")
+                info = found["underlying"], found["lev"]
+            else:
+                self.events.put(("ask_etf", {"symbol": symbol, "avg": avg, "qty": qty, "guess": found}))
+                return
         underlying, lev = info
         syms = list(dict.fromkeys([symbol, underlying]))
         quotes = await rh.get_quotes(self.rh, syms)
@@ -607,43 +740,70 @@ class Worker(threading.Thread):
             log(f"查不到 {symbol}/{underlying} 的报价，跳过")
             return
         u_price, _ = rh.latest_price(u_q)
+        u_prev0, e_prev0 = rh.official_prev_close(u_q), rh.official_prev_close(e_q)
+        adj = live_adj(e_q, u_q, u_prev0, e_prev0, lev)
+        log(f"{symbol} 实时偏差：{'%+.2f%%' % ((adj - 1) * 100) if adj else '暂时算不出，按理论价'}")
         self.events.put(("buy", {
             "symbol": symbol, "avg": avg, "qty": qty,
             "underlying": underlying, "lev": lev,
-            "u_price": u_price,
+            "u_price": u_price, "adj": adj or 1.0,
             "u_prev": rh.official_prev_close(u_q),
             "etf_prev": rh.official_prev_close(e_q),
             "u_close_date": (u_q.get("close") or {}).get("date"),
             "etf_close_date": (e_q.get("close") or {}).get("date"),
         }))
 
-    async def guess_etf(self, symbol: str):
-        """用 Robinhood 的搜索查 ETF 全称，从名字里猜正股和倍数。猜不出返回 None。"""
+    async def search(self, query: str):
+        """调用 Robinhood 的 search，返回 [(代码, 名字)]。"""
+        if self.search_arg is None:
+            tools = await self.rh.session.list_tools()
+            for t in tools.tools:
+                if t.name == "search":
+                    schema = getattr(t, "input_schema", None) or getattr(t, "inputSchema", None) or {}
+                    props = schema.get("properties", {})
+                    req = schema.get("required") or list(props)
+                    self.search_arg = req[0] if req else "query"
+        res = await self.rh.call("search", {self.search_arg or "query": query})
+        return find_items(res), json.dumps(res, ensure_ascii=False)
+
+    async def identify(self, symbol: str):
+        """第一次见到的代码：
+        1) 查全称，名字里没有“2X / 3X”这类倍数 → 当作正股，返回 {"kind": "stock"}
+        2) 有倍数 → Bear / Short / Inverse 是做空，否则做多
+        3) 找正股：名字里直接写了代码（如 2X Long NVDA）就用它；
+           只写了公司名（如 Direxion Daily Anthropic Bear 2X）就再搜公司名，挑出那只正股
+        4) 用行情确认这只正股真的存在
+        找不全就返回已知的部分（交给确认窗），出错返回 None。"""
         try:
-            if self.search_arg is None:
-                tools = await self.rh.session.list_tools()
-                for t in tools.tools:
-                    if t.name == "search":
-                        props = (t.inputSchema or {}).get("properties", {})
-                        req = (t.inputSchema or {}).get("required") or list(props)
-                        self.search_arg = req[0] if req else "query"
-            res = await self.rh.call("search", {self.search_arg or "query": symbol})
-            text = json.dumps(res, ensure_ascii=False)
+            items, raw = await self.search(symbol)
         except Exception as e:
             log(f"自动识别 {symbol} 失败：{e!r}")
             return None
-        i = text.find(f'"{symbol}"')
-        segments = [text[max(0, i - 400): i + 600]] if i >= 0 else []
-        segments.append(text)
-        pat = re.compile(r"(\d(?:\.\d+)?)\s*[xX]\s+(Long|Short|Inverse|Bull|Bear)\s+([A-Z]{1,5})\b")
-        for seg in segments:
-            m = pat.search(seg)
-            if m:
-                lev = float(m.group(1))
-                if m.group(2) in ("Short", "Inverse", "Bear"):
-                    lev = -lev
-                return {"underlying": m.group(3), "lev": lev, "name": m.group(0)}
-        return None
+        name = next((n for s_, n in items if s_ == symbol), None)
+        if not name:
+            log(f"自动识别 {symbol}：搜索结果里没找到它的全称（{raw[:300]}）")
+            return None
+        lev, ticker, company = parse_etf_name(name, symbol)
+        if lev is None:
+            return {"kind": "stock", "name": name}
+        found = {"underlying": "", "lev": lev, "name": name}
+        if not ticker and company:
+            try:
+                cands, _ = await self.search(company)
+            except Exception as e:
+                log(f"按公司名 {company} 搜正股失败：{e!r}")
+                cands = []
+            ticker = pick_underlying(cands, company, symbol)
+        if ticker:
+            try:
+                q = await rh.get_quotes(self.rh, [ticker])
+            except Exception:
+                q = {}
+            if q.get(ticker):
+                found["underlying"] = ticker
+            else:
+                log(f"自动识别 {symbol}：猜的正股 {ticker} 查不到行情")
+        return found
 
     # ----- 演示模式 -----
     async def start_demo(self, sym: str, u_target: float):
@@ -710,7 +870,51 @@ class Worker(threading.Thread):
                         continue
                     self.prices[t["underlying"]] = price
                     self.maybe_new_day(key, t, quotes)
+                    self.maybe_recalibrate(key, get_targets().get(key, t), quotes)
                 self.check_target(key, get_targets().get(key, t), price)
+
+    def maybe_recalibrate(self, sym: str, t: dict, quotes: dict):
+        """盯盘时持续测实时偏差（最近 20 次取中位数，过滤买卖价差的跳动）。
+        还没到的目标，修正后的止盈价变化超过 0.3%（且至少 1 分钱）就提醒我改挂单，10 分钟最多提醒一次。"""
+        pt = datetime.now(ZoneInfo("America/Los_Angeles"))
+        if pt.weekday() >= 5 or not ((6, 30) <= (pt.hour, pt.minute) < (13, 0)):
+            return                      # 只在常规交易时段测，盘前盘后成交稀，偏差不准
+        a = live_adj(quotes.get(sym), quotes.get(t["underlying"]), t["u_prev"], t["etf_prev"], t["lev"])
+        if not a:
+            return
+        hist = self.adj_hist.setdefault(sym, [])
+        hist.append(a)
+        del hist[:-20]
+        if len(hist) < 5:
+            return
+        med = sorted(hist)[len(hist) // 2]
+        now = time.time()
+        if now - self.last_recal.get(sym, 0) < cfg("recalibrate_cooldown_seconds", 600):
+            return
+        trial = dict(t, adj=med)
+        need = float(cfg("recalibrate_percent", 0.3)) / 100
+        changes = []
+        for l in t["levels"]:
+            if l.get("first_done") or l.get("retired"):
+                continue
+            new = round(etf_price_for(l["u_target"], trial), 2)
+            if abs(new - l["etf_target"]) >= max(0.01, l["etf_target"] * need):
+                changes.append((l["u_target"], l["etf_target"], new))
+        if not changes:
+            return
+        self.last_recal[sym] = now
+
+        def fn(rec):
+            rec["adj"] = med
+            for l in rec["levels"]:
+                if not (l.get("first_done") or l.get("retired")):
+                    l["etf_target"] = round(etf_price_for(l["u_target"], rec), 2)
+        modify_target(sym, fn)
+        lines = [f"{t['underlying']} {u:g}：{old:.2f} → {new:.2f}" for u, old, new in changes]
+        msg = f"实时偏差变成 {(med - 1) * 100:+.1f}%，建议改挂单：" + "；".join(lines)
+        log(f"{sym} {msg}")
+        bark(f"{sym} 止盈价建议改为 {changes[-1][2]:.2f}", msg, level="passive")
+        mac_notify(f"{sym} 止盈价建议改为 {changes[-1][2]:.2f}", msg)
 
     def maybe_new_day(self, sym: str, t: dict, quotes: dict):
         """隔夜持仓：新交易日昨收变了，重新算所有目标的 ETF 价格。"""
@@ -728,9 +932,11 @@ class Worker(threading.Thread):
 
         def fn(rec):
             rec.update(u_prev=u_prev, etf_prev=etf_prev, close_date=new_date)
+            a = live_adj(e_q, u_q, u_prev, etf_prev, rec["lev"])
+            rec["adj"] = a or 1.0
             for l in rec["levels"]:
                 old = l["etf_target"]
-                l["etf_target"] = round(calc_etf_target(l["u_target"], u_prev, etf_prev, rec["lev"]), 2)
+                l["etf_target"] = round(etf_price_for(l["u_target"], rec), 2)
                 if abs(l["etf_target"] - old) >= 0.01:
                     changes.append(f"{rec['underlying']} {l['u_target']:g}：{old:.2f} → {l['etf_target']:.2f}")
         modify_target(sym, fn)
@@ -1140,6 +1346,13 @@ class App:
         up = d.get("u_price")
         old = get_targets().get(sym)
 
+        # 安全检查：结果不合理就不开始盯，让我改
+        problem = sanity_problem(sym, und, lev, u_target, d["u_prev"], d["etf_prev"])
+        if problem:
+            log(f"{sym} 目标 {u_target:g} 没通过检查：{problem}")
+            self.show_bad_input(d, problem)
+            return
+
         if old and d.get("qty"):
             # 加仓：入场价按加权平均更新
             def upd(rec):
@@ -1150,6 +1363,8 @@ class App:
                 else:
                     rec["avg"] = a1
                 rec["qty"] = q0 + q1
+                if d.get("adj"):
+                    rec["adj"] = d["adj"]
             modify_target(sym, upd)
 
         if old and old["levels"] and old["levels"][-1]["u_target"] == u_target:
@@ -1160,6 +1375,7 @@ class App:
             etf_t, already = lvl["etf_target"], lvl["first_done"]
         else:
             rec = {"underlying": und, "lev": lev, "u_prev": d["u_prev"], "etf_prev": d["etf_prev"],
+                   "adj": d.get("adj", 1.0),
                    "avg": d["avg"], "qty": d.get("qty", 0), "close_date": d.get("etf_close_date")}
             lvl = new_level(u_target, rec, up)
             rec["levels"] = [lvl]
@@ -1170,6 +1386,10 @@ class App:
         f = self.new_window(f"{sym} 止盈价", sound=False)
         self.label(f, f"{sym} 止盈价  {etf_t:.2f}", 18, bold=True)
         self.label(f, f"{und} 到 {u_target:g} 时 · 已复制", 11, color="gray")
+        a = float(d.get("adj") or 1.0)
+        if abs(a - 1) >= 0.001:
+            theo = calc_etf_target(u_target, d["u_prev"], d["etf_prev"], lev)
+            self.label(f, f"理论 {theo:.2f}，按实时偏差 {(a - 1) * 100:+.1f}% 修正", 11, color="gray")
 
         warnings = []
         if already:
@@ -1191,6 +1411,33 @@ class App:
              f"{und} 到 {u_target:g} 时（{lev_text(lev)}）\n基准昨收 {und} {d['u_prev']:.2f} / {sym} {d['etf_prev']:.2f}")
         log(f"{sym} 止盈价 {etf_t:.2f}（{und} 目标 {u_target:g}），开始盯价")
 
+    # ----- 换算结果不合理：提示并让我改 -----
+    def show_bad_input(self, d: dict, problem: str):
+        sym = d["symbol"]
+        self.close()
+        f = self.new_window(f"{sym} 请检查")
+        self.label(f, "⚠️ 没开始盯，请检查", 14, bold=True, color="#d33")
+        self.label(f, problem, 11)
+
+        def retry():
+            self.close()
+            self.show_buy(d)
+
+        def reset_und():
+            learned = load_json(LEARNED_FILE, {})
+            learned.pop(sym, None)
+            save_json(LEARNED_FILE, learned)
+            log(f"已忘记 {sym} 的对应关系，重新确认")
+            self.close()
+            self.worker.request(("buy", sym, d["avg"], d["qty"]))
+
+        btns = ttk.Frame(f)
+        btns.pack(fill="x", pady=(6, 0))
+        ttk.Button(btns, text="重新输入目标价", command=retry).pack(side="left")
+        ttk.Button(btns, text="改对应正股", command=reset_und).pack(side="left", padx=6)
+        ttk.Button(btns, text="关闭", command=self.close).pack(side="left")
+        self.win.bind("<Escape>", lambda _: self.close())
+
     # ----- 新代码：确认对应哪只正股 -----
     def show_ask_etf(self, d: dict):
         sym, g = d["symbol"], d.get("guess")
@@ -1207,7 +1454,10 @@ class App:
         ttk.Label(row1, text="正股代码").pack(side="left")
         und = ttk.Entry(row1, width=8)
         und.pack(side="left", padx=6)
-        und.insert(0, g["underlying"] if g else sym)
+        if g and g.get("underlying"):
+            und.insert(0, g["underlying"])
+        und.focus_set()
+        err = self.label(f, "", 11, color="#d33")
 
         choices = ["+2 做多", "-2 做空", "+3 做多", "-3 做空", "1 本身就是正股"]
         values = [2, -2, 3, -3, 1]
@@ -1221,9 +1471,13 @@ class App:
 
         def confirm(_=None):
             u = und.get().strip().upper()
-            if not u:
-                return
             lev = values[box.current()]
+            if not u:
+                err.config(text="请填正股代码")
+                return
+            if u == sym and lev != 1:
+                err.config(text=f"正股代码不能是 {sym} 自己，请填它跟踪的那只股票")
+                return
             learned = load_json(LEARNED_FILE, {})
             learned[sym] = {"underlying": u, "leverage": lev}
             save_json(LEARNED_FILE, learned)
@@ -1239,6 +1493,31 @@ class App:
         self.win.bind("<Escape>", lambda _: self.close())
 
 
+async def identify_test(syms):
+    w = Worker(queue.Queue())
+    async with rh.Robinhood() as r:
+        w.rh = r
+        print("\n========== 自动识别测试（不保存、不盯价）==========")
+        for sym in syms:
+            known = etf_info(sym)
+            if known:
+                print(f"{sym:6} 对照表里已有：对应 {known[0]} · {lev_text(known[1])}")
+            try:
+                f = await w.identify(sym)
+            except Exception as e:
+                print(f"{sym:6} ❌ 出错：{e!r}")
+                continue
+            if f is None:
+                print(f"{sym:6} ❌ 没识别出来（详细原因看运行日志最后几行）")
+            elif f.get("kind") == "stock":
+                print(f"{sym:6} ✅ 正股，不处理（{f['name']}）")
+            elif f.get("underlying"):
+                print(f"{sym:6} ✅ 杠杆 ETF：对应 {f['underlying']} · {lev_text(f['lev'])}（{f['name']}）")
+            else:
+                print(f"{sym:6} ⚠️ 认出是{lev_text(f['lev'])}，但没找到正股（{f['name']}），实盘会弹确认窗")
+        print("==================================================\n")
+
+
 def main():
     try:
         if LOG_FILE.exists() and LOG_FILE.stat().st_size > 2_000_000:
@@ -1246,6 +1525,10 @@ def main():
     except Exception:
         pass
     args = sys.argv[1:]
+    if "--identify" in args:           # 只测试“自动识别”，不弹窗、不保存、不盯价
+        syms = [a.upper() for a in args[args.index("--identify") + 1:]] or ["ANTD"]
+        asyncio.run(identify_test(syms))
+        return
     test = demo = None
     if "--test" in args:
         i = args.index("--test")

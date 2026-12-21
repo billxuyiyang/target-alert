@@ -1,8 +1,6 @@
 # 🎯 杠杆 ETF 止盈提醒 · target-alert
 
-**当前版本：v2.1**
-
-https://github.com/user-attachments/assets/1ff5f60f-697c-447f-94a4-d65fbdb8e41b
+**当前版本：v2.1.1**
 
 做杠杆单股 ETF（比如 SNDQ、NVDL）的时候，目标价通常是在**正股**上找的，但止盈单要挂在 **ETF** 上，每次都得手动换算。这个小程序把这件事自动化了：
 
@@ -23,7 +21,9 @@ https://github.com/user-attachments/assets/1ff5f60f-697c-447f-94a4-d65fbdb8e41b
 - **该不该博下一个目标（v2.1 新增）**：输入下一个目标后，弹窗只给一个结论——🟢 值得等 / 🟡 可以等 / 🔴 不值得等
   - 判断依据：移动止损相对入场价（加仓自动加权平均）能锁住至少 1% 利润，以及盈亏比（到下一个目标多赚 ÷ 回撤到止损少赚）≥ 2 值得等、1–2 可以等、< 1 不值得
   - 绿色、黄色 → 挂移动止损博下一段；红色 → 平仓。具体数字记在运行日志里
-- **多空杠杆 ETF 通用**：内置 SNXX/SNDQ、NVDL/NVD、CRCG/CRCD，遇到新代码会自动识别，确认一次就记住
+- **多空杠杆 ETF 通用**：内置 SNXX/SNDQ、NVDL/NVD、CRCG/CRCD、ANTD/ANTT 等；遇到新代码自动识别（先分 ETF 还是正股，再找正股、分多空），认不出来才弹窗确认
+- **实时偏差修正（v2.1.1 新增）**：止盈价 = 理论价 × 实时偏差（ETF 现价 ÷ 按正股现价算出的理论价），修正 ETF 的折价/溢价；盯盘时偏差变了会推送提醒改挂单
+- **安全检查（v2.1.1 新增）**：正股代码填成 ETF 自己、目标价离昨收超过 40%、算出的价格小于 0，都不会开始盯，弹窗说明原因
 - **隔夜持仓**：新交易日按新的昨收重新换算，并提醒你改挂单
 - **平仓自动停止**：全部卖出后停止盯这只，只卖一部分会继续盯
 - **菜单栏 🎯**：查看正在盯的股票、每个目标的换算记录，随时添加 / 修改 / 停止
@@ -70,6 +70,7 @@ bash install.sh
 ```bash
 python3 target_alert.py --test SNDQ        # 模拟买入 SNDQ
 python3 target_alert.py --demo SNDQ 80     # 用模拟价格演示提醒效果
+python3 target_alert.py --identify ANTD   # 只测试自动识别
 ```
 
 ## 设置（config.json）
@@ -81,6 +82,8 @@ python3 target_alert.py --demo SNDQ 80     # 用模拟价格演示提醒效果
 | `trail_buffer_percent` | 移动止损参考的缓冲（按正股算，会自动乘以杠杆倍数），默认 `0.5`，即 2 倍 ETF 往下 1% |
 | `min_locked_profit_percent` | 移动止损至少要锁定多少利润（相对入场价），不到就判为不值得等，默认 `1` |
 | `min_reward_risk` | 等下一个目标的最低盈亏比，默认 `2` |
+| `max_target_move_percent` | 目标价离正股昨收最多多少 %，超过就不盯，默认 `40` |
+| `recalibrate_percent` / `recalibrate_cooldown_seconds` | 实时偏差修正后止盈价变动多少 % 才提醒改挂单、两次提醒的最短间隔，默认 `0.3` / `600` |
 | `keep_awake_pt` | 阻止 Mac 睡眠的时间段（美西时间），默认 `["06:30", "13:00"]` |
 | `poll_orders_seconds` / `poll_quotes_seconds` | 查成交 / 查行情的间隔，默认 5 秒 / 3 秒 |
 | `rearm_percent` / `soft_cooldown_seconds` | 轻提醒：离开多少 % 才算一次、冷却时间 |
@@ -110,6 +113,7 @@ python3 target_alert.py --demo SNDQ 80     # 用模拟价格演示提醒效果
 
 ## 版本记录
 
+- **v2.1.1**：实盘修正——新 ETF 自动识别（ETF / 正股 → 找正股 → 分多空）；安全检查；实时偏差修正 ETF 折价/溢价
 - **v2.1**：移动止损参考价按杠杆留缓冲（正股 0.5% × 倍数，2 倍 ETF 即 1%），同时显示大约对应的正股价格；加下一个目标时给出绿黄红结论（值得等 / 可以等 / 不值得等）
 - **v2.0**：新增多目标价；到过的目标保留记录，作为移动止损参考
 - **v1.0**：自动识别买入、正股目标价换算 ETF 止盈价、两档到价提醒、平仓自动停止、菜单栏、开机自启
