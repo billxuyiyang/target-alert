@@ -1,0 +1,34 @@
+{
+  "bark_url": "",
+  "poll_orders_seconds": 5,
+  "etf_map": {
+    "SNXX": {
+      "underlying": "SNDK",
+      "leverage": 2
+    },
+    "SNDQ": {
+      "underlying": "SNDK",
+      "leverage": -2
+    },
+    "NVDL": {
+      "underlying": "NVDA",
+      "leverage": 2
+    },
+    "NVD": {
+      "underlying": "NVDA",
+      "leverage": -2
+    },
+    "CRCG": {
+      "underlying": "CRCL",
+      "leverage": 2
+    },
+    "CRCD": {
+      "underlying": "CRCL",
+      "leverage": -2
+    }
+  },
+  "keep_awake_pt": [
+    "06:30",
+    "13:00"
+  ]
+}
