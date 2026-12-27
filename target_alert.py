@@ -325,6 +325,7 @@ def add_level(sym: str, u_target: float, last_price=None):
                          "stop_etf": s_etf, "stop_u": s_u, "buf": buf}
             stop_info["locked"], stop_info["locked_ok"] = locked_advice(stop, rec)
             stop_info["rr"] = reward_risk(stop, lvl["etf_target"], rec)
+            stop_info["run"], stop_info["run_bad"], stop_info["run_limit"] = run_space(stop, rec)
             stop_info["verdict"] = overall_verdict(stop_info)
         return {
             "sym": rec.get("symbol", sym), "und": rec["underlying"], "lev": rec["lev"],
@@ -349,12 +350,14 @@ def set_last_level(sym: str, u_target: float, last_price=None):
 
 def stop_ref(level: dict, rec: dict):
     """移动止损参考价：到过的目标对应的 ETF 价格，再往下留一点缓冲。
-    缓冲按正股算（默认 0.5%），再乘以杠杆倍数：2 倍 ETF 就是往下 1%，3 倍就是 1.5%。
+    缓冲按正股算（默认 1%），再乘以杠杆倍数：2 倍 ETF 就是往下 2%，3 倍就是 3%。
+    第一目标的 ETF 价格是按实时偏差修正过的，所以止损价也跟着实时偏差变。
     不管做多还是做空正股，我们手里拿的都是 ETF 多头，所以止损一律在 ETF 价格下方。
     返回 (ETF 止损价, 大约对应的正股价格, ETF 上的缓冲百分比)。"""
-    buf = float(cfg("trail_buffer_percent", 0.5)) * abs(rec["lev"])
+    buf = float(cfg("trail_buffer_percent", 1.0)) * abs(rec["lev"])
     etf = round(level["etf_target"] * (1 - buf / 100), 2)
-    u = rec["u_prev"] * (1 + (etf / rec["etf_prev"] - 1) / rec["lev"])
+    theo = etf / float(rec.get("adj") or 1.0)
+    u = rec["u_prev"] * (1 + (theo / rec["etf_prev"] - 1) / rec["lev"])
     return etf, u, buf
 
 
@@ -391,12 +394,26 @@ def reward_risk(prev: dict, new_etf: float, rec: dict):
             "loss_pct": loss / prev["etf_target"] * 100, "verdict": verdict, "level": level, "need": need}
 
 
+def run_space(level: dict, rec: dict):
+    """已走空间：正股从我入场时的价格到这个目标，已经走了多少 %。
+    走得太多（默认 ≥ 5%），说明这一段已经吃得差不多了、动能可能在衰竭，就不再博下一段。
+    返回 (百分比, 是否太多, 门槛)；没有入场时的正股价就返回 (None, None, 门槛)。"""
+    limit = float(cfg("max_run_percent", 5.0))
+    u_entry = float(rec.get("u_entry") or 0)
+    if u_entry <= 0:
+        return None, None, limit
+    run = abs(level["u_target"] / u_entry - 1) * 100
+    return run, run >= limit, limit
+
+
 VERDICT = {"good": "🟢 值得等", "ok": "🟡 可以等", "bad": "🔴 不值得等"}
 
 
 def overall_verdict(stop_info: dict) -> str:
     """把“能锁住多少利润”和“盈亏比”合成一个结论，取更差的那个。"""
     order = ["bad", "ok", "good"]
+    if stop_info.get("run_bad"):
+        return "bad"
     levels = []
     if stop_info.get("locked_ok") is not None:
         levels.append("good" if stop_info["locked_ok"] else "bad")
@@ -405,6 +422,19 @@ def overall_verdict(stop_info: dict) -> str:
     if not levels:
         return ""
     return min(levels, key=order.index)
+
+
+def bad_reasons(st: dict) -> list:
+    """红灯的原因，一条一句话。"""
+    out = []
+    if st.get("run_bad"):
+        out.append(f"已经走了 {st['run']:.1f}%（≥ {st['run_limit']:g}%），动能可能在衰竭")
+    if st.get("locked_ok") is False:
+        out.append("移动止损锁不住 1% 的利润")
+    rr = st.get("rr")
+    if rr and rr["level"] == "bad":
+        out.append(f"盈亏比只有 {rr['ratio']:.1f}，不到 1")
+    return out
 
 
 def levels_text(rec: dict) -> str:
@@ -482,6 +512,18 @@ def disable_app_nap() -> None:
 
 
 # ---------- 交易时段阻止 Mac 睡眠 ----------
+
+def watchdog(worker):
+    """后台卡住（比如断网后重连卡死）超过 4 分钟没更新状态，就退出程序，
+    launchd 会在几秒内自动重新启动它。"""
+    time.sleep(120)
+    while True:
+        last = getattr(worker, "last_alive", None) or time.time()
+        if time.time() - last > cfg("watchdog_seconds", 240):
+            log(f"后台已经 {int(time.time() - last)} 秒没有响应，自动重启程序")
+            os._exit(3)
+        time.sleep(15)
+
 
 def keep_awake_loop():
     # 你的交易时间（加州时间），可以在 config.json 的 keep_awake_pt 里改
@@ -708,11 +750,19 @@ class Worker(threading.Thread):
             if st.get("rr"):
                 rr = st["rr"]
                 detail += f"；盈亏比 {rr['ratio']:.1f}（多赚 +{rr['gain_pct']:.1f}% / 少赚 −{rr['loss_pct']:.1f}%）"
-            push = f"移动止损 {st['stop_etf']:.2f}"
-            if st.get("verdict"):
-                push += f"\n{VERDICT[st['verdict']]}"
+            if st.get("run") is not None:
+                detail += f"；已走空间 {st['run']:.1f}%（门槛 {st['run_limit']:g}%）"
+            else:
+                detail += "；不知道入场时的正股价，跳过已走空间检查"
+            if st.get("verdict") == "bad":
+                push = (f"{VERDICT['bad']}\n建议在 {info['und']} {st['u']:g}（{info['sym']} {st['etf']:.2f}）平仓\n"
+                        + "；".join(bad_reasons(st)))
+            else:
+                push = (f"{VERDICT.get(st.get('verdict'), '')}\n"
+                        f"新止盈 {info['sym']} {info['etf_target']:.2f}（{info['und']} {u_target:g}）\n"
+                        f"新止损 {info['sym']} {st['stop_etf']:.2f}（{info['und']} 约 {st['stop_u']:.2f}）").strip()
         log(f"目标{info['n']}：{detail}")
-        bark(f"{info['sym']} 新止盈价 {info['etf_target']:.2f}", push or detail)
+        bark(f"{info['sym']} 下一个目标", push or detail)
         self.events.put(("added", info))
 
     async def on_buy(self, symbol: str, avg: float, qty: float):
@@ -893,13 +943,26 @@ class Worker(threading.Thread):
             return
         trial = dict(t, adj=med)
         need = float(cfg("recalibrate_percent", 0.3)) / 100
-        changes = []
-        for l in t["levels"]:
-            if l.get("first_done") or l.get("retired"):
-                continue
+        und = t["underlying"]
+
+        def moved(old, new):
+            return abs(new - old) >= max(0.01, old * need)
+
+        changes = []              # (说明, 旧价, 新价)
+        pending = [l for l in t["levels"] if not (l.get("first_done") or l.get("retired"))]
+        for l in pending:
             new = round(etf_price_for(l["u_target"], trial), 2)
-            if abs(new - l["etf_target"]) >= max(0.01, l["etf_target"] * need):
-                changes.append((l["u_target"], l["etf_target"], new))
+            if moved(l["etf_target"], new):
+                changes.append((f"止盈 {und} {l['u_target']:g}", l["etf_target"], new))
+        # 已经在博下一段（有到过的目标、也有还没到的目标）：移动止损也跟着实时偏差变
+        reached = [l for l in t["levels"] if l.get("first_done")]
+        if reached and pending:
+            anchor = reached[-1]
+            old_stop = stop_ref(anchor, t)[0]
+            new_anchor = dict(anchor, etf_target=round(etf_price_for(anchor["u_target"], trial), 2))
+            new_stop = stop_ref(new_anchor, trial)[0]
+            if moved(old_stop, new_stop):
+                changes.append(("止损", old_stop, new_stop))
         if not changes:
             return
         self.last_recal[sym] = now
@@ -907,14 +970,14 @@ class Worker(threading.Thread):
         def fn(rec):
             rec["adj"] = med
             for l in rec["levels"]:
-                if not (l.get("first_done") or l.get("retired")):
-                    l["etf_target"] = round(etf_price_for(l["u_target"], rec), 2)
+                l["etf_target"] = round(etf_price_for(l["u_target"], rec), 2)
         modify_target(sym, fn)
-        lines = [f"{t['underlying']} {u:g}：{old:.2f} → {new:.2f}" for u, old, new in changes]
+        lines = [f"{name}：{old:.2f} → {new:.2f}" for name, old, new in changes]
         msg = f"实时偏差变成 {(med - 1) * 100:+.1f}%，建议改挂单：" + "；".join(lines)
         log(f"{sym} {msg}")
-        bark(f"{sym} 止盈价建议改为 {changes[-1][2]:.2f}", msg, level="passive")
-        mac_notify(f"{sym} 止盈价建议改为 {changes[-1][2]:.2f}", msg)
+        title = f"{sym} 建议改挂单：" + "，".join(f"{n.split()[0]} {new:.2f}" for n, _, new in changes)
+        bark(title, msg, level="passive")
+        mac_notify(title, msg)
 
     def maybe_new_day(self, sym: str, t: dict, quotes: dict):
         """隔夜持仓：新交易日昨收变了，重新算所有目标的 ETF 价格。"""
@@ -1024,6 +1087,7 @@ class Worker(threading.Thread):
     def write_status(self):
         if self.test_symbol or self.demo:
             return
+        self.last_alive = time.time()
         try:
             save_json(STATUS_FILE, {"connected": self.connected, "updated": time.time(),
                                     "prices": self.prices, "alerting": bool(self.alerts)})
@@ -1291,20 +1355,29 @@ class App:
     def show_added(self, d: dict):
         sym, und = d["sym"], d["und"]
         st = d.get("stop")
-        f = self.new_window(f"{sym} 新止盈价", sound=False)
-        self.label(f, f"{sym} 新止盈价  {d['etf_target']:.2f}", 18, bold=True)
-        self.label(f, f"{und} 到 {d['u_target']:g} 时 · 已复制", 11, color="gray")
-        if st:
-            self.label(f, f"移动止损  {st['stop_etf']:.2f}", 15, bold=True)
-            if st.get("verdict"):
-                self.label(f, VERDICT[st["verdict"]], 16, bold=True)
+        bad = bool(st and st.get("verdict") == "bad")
+        f = self.new_window(f"{sym} 下一个目标", sound=False)
+        if st and st.get("verdict"):
+            self.label(f, VERDICT[st["verdict"]], 18, bold=True)
+        if bad:
+            self.label(f, f"建议在这里平仓（{und} {st['u']:g} · {sym} {st['etf']:.2f}）", 13, bold=True)
+            for why in bad_reasons(st):
+                self.label(f, why, 11, color="gray")
+        else:
+            self.label(f, f"新止盈价  {sym} {d['etf_target']:.2f}", 16, bold=True)
+            self.label(f, f"{und} 到 {d['u_target']:g} 时 · 已复制", 11, color="gray")
+            if st:
+                self.label(f, f"新止损价  {sym} {st['stop_etf']:.2f}", 16, bold=True)
+                self.label(f, f"第一目标 {st['etf']:.2f} 往下 {st['buf']:g}% · 约 {und} {st['stop_u']:.2f}",
+                           11, color="gray")
         if d.get("already"):
             self.label(f, f"⚠️ {und} 已经过了 {d['u_target']:g}，确认没填反？", 11, color="#d33")
-        self.copy(f"{d['etf_target']:.2f}")
+        if not bad:
+            self.copy(f"{d['etf_target']:.2f}")
         btns = ttk.Frame(f)
         btns.pack(fill="x", pady=(6, 0))
         ttk.Button(btns, text="关闭", command=self.close).pack(side="left")
-        if st:
+        if st and not bad:
             ttk.Button(btns, text="复制止损价",
                        command=lambda: self.copy(f"{st['stop_etf']:.2f}")).pack(side="left", padx=6)
         self.win.bind("<Return>", lambda _: self.close())
@@ -1362,6 +1435,11 @@ class App:
                     rec["avg"] = round((a0 * q0 + a1 * q1) / (q0 + q1), 4)
                 else:
                     rec["avg"] = a1
+                ue0, ue1 = float(rec.get("u_entry") or 0), float(up or 0)
+                if q0 > 0 and ue0 > 0 and ue1 > 0:
+                    rec["u_entry"] = round((ue0 * q0 + ue1 * q1) / (q0 + q1), 4)
+                elif ue1 > 0:
+                    rec["u_entry"] = ue1
                 rec["qty"] = q0 + q1
                 if d.get("adj"):
                     rec["adj"] = d["adj"]
@@ -1376,7 +1454,8 @@ class App:
         else:
             rec = {"underlying": und, "lev": lev, "u_prev": d["u_prev"], "etf_prev": d["etf_prev"],
                    "adj": d.get("adj", 1.0),
-                   "avg": d["avg"], "qty": d.get("qty", 0), "close_date": d.get("etf_close_date")}
+                   "avg": d["avg"], "qty": d.get("qty", 0), "close_date": d.get("etf_close_date"),
+                   "u_entry": up}
             lvl = new_level(u_target, rec, up)
             rec["levels"] = [lvl]
             set_target(sym, rec)
@@ -1556,6 +1635,8 @@ def main():
     worker = Worker(events, test, demo)
     worker.start()
     threading.Thread(target=keep_awake_loop, daemon=True).start()
+    if not test and not demo:
+        threading.Thread(target=watchdog, args=(worker,), daemon=True).start()
     app = App(worker, events)
     signal.signal(signal.SIGINT, lambda *_: app.root.quit())
     signal.signal(signal.SIGTERM, lambda *_: app.root.quit())

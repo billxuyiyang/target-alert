@@ -168,17 +168,28 @@ class Robinhood:
             redirect_handler=_open_browser,
             callback_handler=_wait_for_callback,
         )
-        http = create_mcp_http_client(auth=auth)
-        await self._stack.enter_async_context(http)
-        read, write = await self._stack.enter_async_context(
-            streamable_http_client(SERVER_URL, http_client=http)
-        )
-        self.session = await self._stack.enter_async_context(ClientSession(read, write))
-        await self.session.initialize()
+        try:
+            # 断网时连接可能一直卡住：最多等 45 秒，超时就报错，让主程序过一会儿再连
+            async with asyncio.timeout(45):
+                http = create_mcp_http_client(auth=auth)
+                await self._stack.enter_async_context(http)
+                read, write = await self._stack.enter_async_context(
+                    streamable_http_client(SERVER_URL, http_client=http)
+                )
+                self.session = await self._stack.enter_async_context(ClientSession(read, write))
+                await self.session.initialize()
+        except BaseException:
+            await self.__aexit__()
+            raise
         return self
 
     async def __aexit__(self, *exc):
-        await self._stack.aclose()
+        # 关闭旧连接最多等 10 秒，卡住就不管它了
+        try:
+            async with asyncio.timeout(10):
+                await self._stack.aclose()
+        except BaseException:
+            pass
 
     async def call(self, tool: str, args: dict | None = None) -> dict:
         if tool not in ALLOWED_TOOLS:
