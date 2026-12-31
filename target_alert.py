@@ -17,11 +17,13 @@ target_alert.py —— 杠杆 ETF 止盈提醒（主程序）
 手动运行：      python3 target_alert.py
 模拟买入：      python3 target_alert.py --test SNDQ
 演示提醒效果：  python3 target_alert.py --demo SNDQ 80
+演示开仓止损：  python3 target_alert.py --demo-stop SNDQ
 测试自动识别：  python3 target_alert.py --identify ANTD ANTU NVDQ SNDK
 停止：          在终端按 Control + C
 """
 
 import asyncio
+import math
 import fcntl
 import importlib.util
 import json
@@ -37,7 +39,7 @@ import threading
 import time
 import tkinter as tk
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tkinter import ttk
 from zoneinfo import ZoneInfo
@@ -56,6 +58,7 @@ STATUS_FILE = DATA / "status.json"         # 运行状态（菜单栏读取）
 CMD_DIR = DATA / "commands"                # 菜单栏发来的指令
 LOCK_FILE = DATA / "app.lock"
 LOG_FILE = DATA / "log.txt"
+OPENS_FILE = DATA / "opens.json"           # 每天开盘价（6:30 后第一笔常规成交）
 
 
 # ---------- 小工具 ----------
@@ -361,6 +364,73 @@ def stop_ref(level: dict, rec: dict):
     return etf, u, buf
 
 
+def pt_now():
+    return datetime.now(ZoneInfo("America/Los_Angeles"))
+
+
+def today_open(und: str):
+    """今天记下的开盘价；没有就返回 None。"""
+    return load_json(OPENS_FILE, {}).get(pt_now().date().isoformat(), {}).get(und)
+
+
+def minutes_since_open(ts=None) -> float:
+    pt = datetime.fromtimestamp(ts, ZoneInfo("America/Los_Angeles")) if ts else pt_now()
+    return (pt - pt.replace(hour=6, minute=30, second=0, microsecond=0)).total_seconds() / 60
+
+
+def make_plan(rec: dict, u_open, u_entry, buy_ts=None, force_open=False):
+    """计划入场价 = 分时图第一个价格往我的方向 1%（相对昨收的百分比，比如 +2.56% → +1.56%）。
+    做多正股往上、做空正股往下。
+    只用于开盘后 30 分钟内的买入；算出来的止损如果不在亏损那一边（盘中晚些时候买会这样），
+    或者没有开盘价，就用买入时的正股价。"""
+    d = 1 if rec["lev"] > 0 else -1
+    off = float(cfg("entry_offset_percent", 1.0))
+    sp = float(cfg("stop_percent", 1.5))
+    early = force_open or minutes_since_open(buy_ts) <= float(cfg("open_plan_minutes", 30))
+    if u_open and rec.get("u_prev") and early:
+        plan = rec["u_prev"] * (1 + (u_open / rec["u_prev"] - 1) + d * off / 100)
+        stop = plan * (1 - d * sp / 100)
+        if not u_entry or (stop < u_entry if d > 0 else stop > u_entry):
+            return plan, "open"
+    if u_entry:
+        return float(u_entry), "entry"
+    return None, None
+
+
+def initial_stop(rec: dict):
+    """开仓止损：计划入场价反向 1.5%（程序盯正股提醒）；
+    保护单 = ETF 止损价再往下 0.5%（按 ETF 算，挂在 Robinhood，防滑点）。"""
+    plan = rec.get("plan_u")
+    if not plan:
+        return None
+    d = 1 if rec["lev"] > 0 else -1
+    sp = float(cfg("stop_percent", 1.5))
+    ex = float(cfg("protect_extra_percent", 0.5))
+    stop_u = plan * (1 - d * sp / 100)
+    stop_etf = etf_price_for(stop_u, rec)
+    # 保护单：在 ETF 止损价的基础上，ETF 再往下 0.5%（按 ETF 算，不是正股），专门防滑点
+    prot_etf = stop_etf * (1 - ex / 100)
+    theo = prot_etf / float(rec.get("adj") or 1.0)
+    prot_u = rec["u_prev"] * (1 + (theo / rec["etf_prev"] - 1) / rec["lev"])
+    return {"kind": "initial", "plan": plan, "basis": rec.get("plan_basis"),
+            "u": stop_u, "etf": round(stop_etf, 2),
+            "protect_u": prot_u, "protect_etf": round(prot_etf, 2),
+            "pct": sp, "extra": ex}
+
+
+def active_stop(rec: dict):
+    """现在生效的止损：到过第一目标后用移动止损，没到过用开仓止损。"""
+    reached = [l for l in rec.get("levels", []) if l.get("first_done")]
+    if reached:
+        etf, u, buf = stop_ref(reached[-1], rec)
+        return {"kind": "trail", "u": u, "etf": etf, "buf": buf}
+    return initial_stop(rec)
+
+
+def stop_hit(price: float, stop_u: float, lev: float) -> bool:
+    return price <= stop_u if lev > 0 else price >= stop_u
+
+
 def locked_advice(level: dict, rec: dict):
     """到了某个目标：移动止损能锁定多少利润？不到门槛（默认 1%）就建议在这里平仓。
     返回 (文字, 是否值得继续拿) ；不知道入场价时返回 (None, None)。"""
@@ -572,6 +642,7 @@ class Worker(threading.Thread):
         self.demo = demo                # (代码, 正股目标价)
         self.demo_start = None
         self.demo_target = None
+        self.stop_demo = None
         self.loop = None
         self.requests = None            # 界面发回来的请求
         self.pending = []
@@ -581,6 +652,8 @@ class Worker(threading.Thread):
         self.search_arg = None
         self.adj_hist = {}
         self.last_recal = {}
+        self.open_keys_logged = None
+        self.saw_first_minute = False
         self.alerts = {}                # 正在响的强提醒
         self.connected = False
         self.prices = {}
@@ -623,6 +696,7 @@ class Worker(threading.Thread):
                             tg.create_task(self.poll_ntfy())
                         else:
                             tg.create_task(self.poll_orders())
+                            tg.create_task(self.capture_opens())
                             tg.create_task(self.watch_prices())
                             tg.create_task(self.poll_ntfy())
                             tg.create_task(self.poll_commands())
@@ -711,6 +785,8 @@ class Worker(threading.Thread):
                     price, _ = rh.latest_price(q.get(sym, {}))
                     log(f"测试模式：模拟买入 {sym}")
                     await self.on_buy(sym, price or 0, 0)
+                elif kind == "demo" and item[1] == "stop":
+                    await self.start_stop_demo(item[2])
                 elif kind == "demo":
                     await self.start_demo(item[1], item[2])
                 elif kind == "ack":
@@ -796,7 +872,7 @@ class Worker(threading.Thread):
         self.events.put(("buy", {
             "symbol": symbol, "avg": avg, "qty": qty,
             "underlying": underlying, "lev": lev,
-            "u_price": u_price, "adj": adj or 1.0,
+            "u_price": u_price, "adj": adj or 1.0, "u_open": today_open(underlying), "t_buy": time.time(),
             "u_prev": rh.official_prev_close(u_q),
             "etf_prev": rh.official_prev_close(e_q),
             "u_close_date": (u_q.get("close") or {}).get("date"),
@@ -873,7 +949,122 @@ class Worker(threading.Thread):
         self.demo_start = time.time()
         log(f"演示开始：模拟 {und} 走向 {u_target:g}，大约 12 秒后第一次碰到")
 
+    async def start_stop_demo(self, sym: str):
+        """v2.3 演示：模拟“开盘 +2.5% → 计划在 +1.5% 做空 → 买晚了在 +0.5% 成交”，
+        然后正股反弹：先差一点碰到止损（不提醒），再碰到止损（强提醒）。只是演示，不会下单、不影响真实持仓。"""
+        info = etf_info(sym)
+        if not info:
+            log(f"演示模式需要对照表里已有的代码，{sym} 不在表里")
+            return
+        und, lev = info
+        q = await rh.get_quotes(self.rh, list(dict.fromkeys([sym, und])))
+        u_prev, e_prev = rh.official_prev_close(q[und]), rh.official_prev_close(q[sym])
+        d = 1 if lev > 0 else -1                       # 交易方向（正股）：做多 +1，做空 -1
+        u_open = u_prev * (1 - d * 0.025)               # 开盘逆着我跳 2.5%
+        fill = u_prev * (1 - d * 0.005)                 # 买晚了：比计划差 1%
+        rec = {"u_prev": u_prev, "etf_prev": e_prev, "lev": lev}
+        plan = rec["u_prev"] * (1 + (u_open / rec["u_prev"] - 1) + d * cfg("entry_offset_percent", 1.0) / 100)
+        stop = plan * (1 - d * cfg("stop_percent", 1.5) / 100)
+        self.demo_target = None
+        self.stop_demo = {"fill": fill, "plan": plan, "stop": stop, "d": d,
+                          "old": fill * (1 - d * 0.015), "old_said": False}
+        self.demo_start = None
+        log(f"演示开始：{und} 昨收 {u_prev:.2f}，模拟开盘 {u_open:.2f}（{(u_open / u_prev - 1) * 100:+.1f}%），"
+            f"计划入场 {plan:.2f}，买晚了在 {fill:.2f} 成交。输入任意一个止盈目标价，回车后开始模拟走势")
+        self.events.put(("buy", {
+            "symbol": sym, "avg": round(calc_etf_target(fill, u_prev, e_prev, lev), 2), "qty": 0,
+            "underlying": und, "lev": lev, "u_price": fill, "adj": 1.0, "u_open": u_open,
+            "u_prev": u_prev, "etf_prev": e_prev, "demo": True,
+            "u_close_date": None, "etf_close_date": None}))
+
+    def stop_demo_price(self, elapsed: float) -> float:
+        """演示走势：成交价 → 差 0.1% 碰到止损 → 回落 → 越过止损。"""
+        sd = self.stop_demo
+        near = sd["stop"] * (1 + sd["d"] * 0.001)        # 离止损还差 0.1%
+        back = sd["plan"]
+        beyond = sd["stop"] * (1 - sd["d"] * 0.003)      # 越过止损 0.3%
+        pts = [(0, sd["fill"]), (14, near), (22, back), (34, beyond), (80, beyond)]
+        for (t0, p0), (t1, p1) in zip(pts, pts[1:]):
+            if elapsed <= t1:
+                k = (elapsed - t0) / (t1 - t0)
+                return p0 + (p1 - p0) * (0.5 - 0.5 * math.cos(math.pi * k))
+        return beyond
+
     # ----- 盯价格 -----
+    async def capture_opens(self):
+        """记“分时图第一个价格”：每个交易日 6:30:00–6:31:00（美西）这一分钟里的最后一笔常规成交，
+        也就是分时图第一分钟的价格。不用日 K 的开盘价（开盘集合竞价那一笔，可能差很多）。
+        程序在第一分钟里没在看（比如 6:35 才启动），就不记，止损改用买入价算。"""
+        first_min = {}
+        while True:
+            await asyncio.sleep(2)
+            pt = pt_now()
+            if pt.weekday() >= 5 or not ((6, 29) <= (pt.hour, pt.minute) < (6, 33)):
+                if pt.hour < 6:
+                    first_min, self.saw_first_minute = {}, False
+                continue
+            day = pt.date().isoformat()
+            opens = load_json(OPENS_FILE, {})
+            today = opens.get(day, {})
+            unds = {v["underlying"] for v in cfg("etf_map", {}).values()}
+            unds |= {v["underlying"] for v in load_json(LEARNED_FILE, {}).values()}
+            unds |= {t["underlying"] for t in get_targets().values() if not t.get("demo")}
+            missing = sorted(u for u in unds if u not in today)
+            if not missing:
+                continue
+            try:
+                quotes = await rh.get_quotes(self.rh, missing)
+            except Exception as e:
+                log(f"记开盘价时查行情失败：{e!r}")
+                continue
+            t0 = pt.replace(hour=6, minute=30, second=0, microsecond=0)
+            t1 = pt.replace(hour=6, minute=31, second=0, microsecond=0)
+            new = {}
+            for u, q in quotes.items():
+                qq = q.get("quote") or {}
+                p, t = qq.get("last_trade_price"), rh._parse_time(qq.get("venue_last_trade_time"))
+                if not (p and t):
+                    continue
+                if t0 <= t < t1:
+                    first_min[u] = float(p)            # 第一分钟里最新的一笔，分钟结束时就是分时图第一个点
+                elif t >= t1 and u in first_min:
+                    new[u] = first_min.pop(u)
+            if pt >= t1.replace(second=20):            # 第一分钟一笔都没成交的，用 6:31 之后第一笔
+                for u, q in quotes.items():
+                    if u not in new and u not in today and u not in first_min:
+                        qq = q.get("quote") or {}
+                        t = rh._parse_time(qq.get("venue_last_trade_time"))
+                        if qq.get("last_trade_price") and t and t1 <= t < t1.replace(minute=32) and self.saw_first_minute:
+                            new[u] = float(qq["last_trade_price"])
+            if pt < t1:
+                self.saw_first_minute = True
+            if new:
+                today.update(new)
+                opens = {k: v for k, v in opens.items() if k >= (pt.date() - timedelta(days=10)).isoformat()}
+                opens[day] = today
+                save_json(OPENS_FILE, opens)
+                log("记下分时图第一个价格：" + "，".join(f"{u} {p:g}" for u, p in sorted(new.items())))
+                self.replan_today(new)
+
+    def replan_today(self, new_opens: dict):
+        """开盘第一分钟里就买了（那时开盘价还没记好）：记好以后，把止损改成按开盘价算，并提醒我。"""
+        for key, t in get_targets().items():
+            if t.get("demo") or t.get("plan_basis") == "open" or t["underlying"] not in new_opens:
+                continue
+            if not t.get("created") or minutes_since_open(t["created"]) > float(cfg("open_plan_minutes", 30)):
+                continue
+            plan, basis = make_plan(t, new_opens[t["underlying"]], t.get("u_entry"), t["created"])
+            if basis != "open":
+                continue
+            modify_target(key, lambda r: r.update(plan_u=plan, plan_basis="open"))
+            st = initial_stop(get_targets()[key])
+            sym, und = t.get("symbol", key), t["underlying"]
+            msg = (f"计划入场 {plan:.2f}（分时图第一个价格往交易方向 1%）\n"
+                   f"止损 {und} {st['u']:.2f}（程序提醒）\n保护单 {sym} {st['protect_etf']:.2f}")
+            log(f"{sym} 止损已按开盘价更新：" + msg.replace("\n", "；"))
+            bark(f"{sym} 止损已更新，记得改保护单", msg)
+            mac_notify(f"{sym} 保护单改为 {st['protect_etf']:.2f}", msg.replace("\n", "；"))
+
     async def watch_prices(self):
         last_beat = 0
         while True:
@@ -902,15 +1093,30 @@ class Worker(threading.Thread):
             for key, t in targets.items():
                 if t.get("demo"):
                     if self.demo_start is None:
-                        continue
+                        if not self.stop_demo:
+                            continue
+                        self.demo_start = time.time()      # 止损演示：输入目标价、开始盯以后才开始走
+                        log(f"[演示] 止损在 {t['underlying']} {active_stop(t)['u']:.2f}，开始模拟走势")
                     elapsed = time.time() - self.demo_start
-                    if elapsed > 80:
+                    if elapsed > (50 if self.stop_demo else 80):
                         remove_target(key)
                         self.demo_start = None
+                        self.stop_demo = None
                         log("演示结束，按 Control + C 退出")
                         continue
-                    price = demo_price(self.demo_target, t["lev"], elapsed)
-                    log(f"[演示] {t['underlying']} 模拟价 {price:.2f}")
+                    if self.stop_demo:
+                        price = self.stop_demo_price(elapsed)
+                        st = active_stop(t)
+                        gap = (st["u"] / price - 1) * 100 * (1 if t["lev"] < 0 else -1)
+                        log(f"[演示] {t['underlying']} 模拟价 {price:.2f}（离止损 {st['u']:.2f} 还差 {gap:+.2f}%）")
+                        sd = self.stop_demo
+                        if not sd["old_said"] and stop_hit(price, sd["old"], t["lev"]):
+                            sd["old_said"] = True
+                            log(f"[演示] ↑ 如果还用旧办法（从成交价算 ETF −3%，约 {t['underlying']} {sd['old']:.2f}），"
+                                f"到这里就已经被扫掉了；新止损还没碰到")
+                    else:
+                        price = demo_price(self.demo_target, t["lev"], elapsed)
+                        log(f"[演示] {t['underlying']} 模拟价 {price:.2f}")
                 else:
                     u_q = quotes.get(t["underlying"])
                     if not u_q:
@@ -922,6 +1128,7 @@ class Worker(threading.Thread):
                     self.maybe_new_day(key, t, quotes)
                     self.maybe_recalibrate(key, get_targets().get(key, t), quotes)
                 self.check_target(key, get_targets().get(key, t), price)
+                self.check_stop(key, get_targets().get(key, t), price)
 
     def maybe_recalibrate(self, sym: str, t: dict, quotes: dict):
         """盯盘时持续测实时偏差（最近 20 次取中位数，过滤买卖价差的跳动）。
@@ -963,6 +1170,10 @@ class Worker(threading.Thread):
             new_stop = stop_ref(new_anchor, trial)[0]
             if moved(old_stop, new_stop):
                 changes.append(("止损", old_stop, new_stop))
+        if not reached:
+            st0, st1 = initial_stop(t), initial_stop(trial)
+            if st0 and st1 and moved(st0["protect_etf"], st1["protect_etf"]):
+                changes.append(("保护单", st0["protect_etf"], st1["protect_etf"]))
         if not changes:
             return
         self.last_recal[sym] = now
@@ -1036,6 +1247,31 @@ class Worker(threading.Thread):
             elif s * (target - price) >= target * cfg("rearm_percent", 0.3) / 100:
                 if l.get("first_done") and not l.get("away"):
                     update_level(key, i, away=True)
+
+    def check_stop(self, key: str, t: dict, price: float):
+        """盯正股：碰到止损价就强提醒我手动平仓。每个止损价只强提醒一次。"""
+        if not t:
+            return
+        st = active_stop(t)
+        if not st:
+            return
+        tag = f"{st['kind']}-{st['u']:.4f}"
+        if t.get("stop_alerted") == tag or not stop_hit(price, st["u"], t["lev"]):
+            return
+        modify_target(key, lambda r: r.__setitem__("stop_alerted", tag))
+        sym, und = t.get("symbol", key), t["underlying"]
+        name = "移动止损" if st["kind"] == "trail" else "止损"
+        title = f"⚠️ {name}：{und} 到 {st['u']:.2f} 了"
+        body = f"建议平仓 {sym}（约 {st['etf']:.2f}）· 现价 {und} {price:.2f}\n点这条通知 = 我知道了"
+        aid = f"{key}-stop-{int(time.time())}"
+        self.alerts[aid] = {"key": key, "title": title, "body": body, "started": time.time(), "next": 0}
+        self.ntfy_since = int(time.time()) - 5
+        log(f"止损提醒：{title}（{sym} 约 {st['etf']:.2f}）")
+        self.events.put(("alert", {"id": aid, "key": key, "sym": sym, "und": und, "stop": True,
+                                   "title": title, "line": f"建议平仓 {sym}（约 {st['etf']:.2f}）",
+                                   "target": st["u"], "etf_target": st["etf"], "price": price,
+                                   "label": "", "advice": None, "advice_ok": None}))
+        self.repeat_strong_alerts()
 
     # ----- 强提醒：重复推送，直到“我知道了” -----
     def strong_alert(self, key: str, i: int, sym: str, t: dict, l: dict, price: float):
@@ -1119,10 +1355,13 @@ class Worker(threading.Thread):
             t = get_targets()[sym]
             lvl = set_last_level(sym, u_target, self.prices.get(t["underlying"]))
             msg = f"{t['underlying']} 目标 {u_target:g} → {sym} 止盈价 {lvl['etf_target']:.2f}"
-            log(f"菜单栏修改：{msg}")
+            problem = sanity_problem(sym, t["underlying"], t["lev"], u_target, t["u_prev"], t["etf_prev"])
+            log(f"菜单栏修改：{msg}" + (f"（⚠️ {problem}）" if problem else ""))
             bark(f"{sym} 止盈价改为 {lvl['etf_target']:.2f}", msg)
-            self.events.put(("copy", f"{lvl['etf_target']:.2f}"))
-            mac_notify(f"{sym} 止盈价改为 {lvl['etf_target']:.2f}", msg + "（已复制）")
+            self.events.put(("set_done", {"sym": sym, "und": t["underlying"], "u_target": u_target,
+                                          "etf_target": lvl["etf_target"], "adj": t.get("adj", 1.0),
+                                          "theo": calc_etf_target(u_target, t["u_prev"], t["etf_prev"], t["lev"]),
+                                          "problem": problem}))
         elif kind == "remove" and sym:
             remove_target(sym)
             self.clear_alerts(sym)
@@ -1188,7 +1427,7 @@ class App:
                     self.copy(data)
                 elif kind == "quit":
                     self.root.quit()
-                elif kind == "added":           # 新目标的结果优先显示
+                elif kind in ("added", "set_done"):   # 新目标 / 改目标的结果优先显示
                     self.close()
                     self.waiting.insert(0, (kind, data))
                 else:
@@ -1205,6 +1444,8 @@ class App:
                 self.show_add_input(data)
             elif kind == "added":
                 self.show_added(data)
+            elif kind == "set_done":
+                self.show_set_done(data)
         self.root.after(200, self.pump)
 
     # 强提醒期间，每 2.5 秒响一次
@@ -1290,10 +1531,13 @@ class App:
         w.configure(bg=bg)
         f = tk.Frame(w, bg=bg, padx=14, pady=12)
         f.pack(fill="both", expand=True)
-        tk.Label(f, text=f"🎯 {d['und']} 到 {d['target']:g} 了" + (f"（{d['label']}）" if d['label'] else ""),
-                 font=("Helvetica", 18, "bold"), fg="white", bg=bg).pack(anchor="w")
-        tk.Label(f, text=f"{d['sym']} 止盈价 {d['etf_target']:.2f}",
-                 font=("Helvetica", 13), fg="white", bg=bg).pack(anchor="w", pady=(2, 6))
+        if d.get("stop"):
+            title, line = d["title"], d["line"]
+        else:
+            title = f"🎯 {d['und']} 到 {d['target']:g} 了" + (f"（{d['label']}）" if d['label'] else "")
+            line = f"{d['sym']} 止盈价 {d['etf_target']:.2f}"
+        tk.Label(f, text=title, font=("Helvetica", 18, "bold"), fg="white", bg=bg).pack(anchor="w")
+        tk.Label(f, text=line, font=("Helvetica", 13), fg="white", bg=bg).pack(anchor="w", pady=(2, 6))
         if d.get("advice"):
             box = tk.Frame(f, bg="white", padx=10, pady=4)
             box.pack(anchor="w", pady=(0, 8))
@@ -1314,7 +1558,8 @@ class App:
         btns = tk.Frame(f, bg=bg)
         btns.pack(anchor="w")
         tk.Button(btns, text="我知道了", command=ack, font=("Helvetica", 13)).pack(side="left")
-        tk.Button(btns, text="加下一个目标", command=next_target, font=("Helvetica", 13)).pack(side="left", padx=8)
+        if not d.get("stop"):
+            tk.Button(btns, text="加下一个目标", command=next_target, font=("Helvetica", 13)).pack(side="left", padx=8)
         w.protocol("WM_DELETE_WINDOW", ack)
         w.bind("<Return>", lambda _: ack())
         self.alert_wins[d["id"]] = w
@@ -1416,8 +1661,9 @@ class App:
     # ----- 显示 ETF 止盈价 -----
     def show_result(self, d: dict, u_target: float):
         sym, und, lev = d["symbol"], d["underlying"], d["lev"]
+        key = sym + "-演示" if d.get("demo") else sym       # 演示用单独的记录，不碰真实持仓
         up = d.get("u_price")
-        old = get_targets().get(sym)
+        old = get_targets().get(key)
 
         # 安全检查：结果不合理就不开始盯，让我改
         problem = sanity_problem(sym, und, lev, u_target, d["u_prev"], d["etf_prev"])
@@ -1443,22 +1689,27 @@ class App:
                 rec["qty"] = q0 + q1
                 if d.get("adj"):
                     rec["adj"] = d["adj"]
-            modify_target(sym, upd)
+            modify_target(key, upd)
 
         if old and old["levels"] and old["levels"][-1]["u_target"] == u_target:
             etf_t = old["levels"][-1]["etf_target"]        # 加仓、目标没变：什么都不动
             already = False
         elif old and old["levels"]:
-            lvl = set_last_level(sym, u_target, up)        # 加仓、改了目标：只改最新的那个
+            lvl = set_last_level(key, u_target, up)        # 加仓、改了目标：只改最新的那个
             etf_t, already = lvl["etf_target"], lvl["first_done"]
         else:
             rec = {"underlying": und, "lev": lev, "u_prev": d["u_prev"], "etf_prev": d["etf_prev"],
                    "adj": d.get("adj", 1.0),
                    "avg": d["avg"], "qty": d.get("qty", 0), "close_date": d.get("etf_close_date"),
                    "u_entry": up}
+            rec["created"] = d.get("t_buy") or time.time()
+            rec["plan_u"], rec["plan_basis"] = make_plan(rec, d.get("u_open"), up, rec["created"],
+                                                         force_open=bool(d.get("demo")))
             lvl = new_level(u_target, rec, up)
             rec["levels"] = [lvl]
-            set_target(sym, rec)
+            if d.get("demo"):
+                rec.update(demo=True, symbol=sym)
+            set_target(key, rec)
             etf_t, already = lvl["etf_target"], lvl["first_done"]
 
         self.close()
@@ -1469,6 +1720,17 @@ class App:
         if abs(a - 1) >= 0.001:
             theo = calc_etf_target(u_target, d["u_prev"], d["etf_prev"], lev)
             self.label(f, f"理论 {theo:.2f}，按实时偏差 {(a - 1) * 100:+.1f}% 修正", 11, color="gray")
+
+        st = initial_stop(get_targets().get(key) or {}) if get_targets().get(key) else None
+        if st and not get_targets()[key]["levels"][0].get("first_done"):
+            how = (f"计划入场 {st['plan']:.2f}（分时第一个价往{'上' if lev > 0 else '下'} {cfg('entry_offset_percent', 1.0):g}%）"
+                   if st["basis"] == "open" else f"买入时 {und} {st['plan']:.2f}（开盘 30 分钟后买入或没记到开盘价）")
+            self.label(f, f"止损  {und} {st['u']:.2f} · 到了程序提醒你", 13, bold=True)
+            self.label(f, f"{how} 反向 {st['pct']:g}%", 11, color="gray")
+            self.label(f, f"保护单  {sym} {st['protect_etf']:.2f}（约 {und} {st['protect_u']:.2f}）", 13, bold=True)
+            self.label(f, f"ETF 止损价 {st['etf']:.2f} 再往下 {st['extra']:g}%，挂在 Robinhood 防滑点", 11, color="gray")
+            if up and stop_hit(up, st["u"], lev):
+                self.label(f, f"⚠️ {und} 现价 {up:.2f} 已经过了止损价", 11, color="#d33")
 
         warnings = []
         if already:
@@ -1483,12 +1745,35 @@ class App:
         btns = ttk.Frame(f)
         btns.pack(fill="x", pady=(6, 0))
         ttk.Button(btns, text="关闭", command=self.close).pack(side="left")
+        if st:
+            ttk.Button(btns, text="复制保护单价",
+                       command=lambda: self.copy(f"{st['protect_etf']:.2f}")).pack(side="left", padx=6)
         self.win.bind("<Return>", lambda _: self.close())
         self.win.bind("<Escape>", lambda _: self.close())
 
+        extra = (f"\n止损 {und} {st['u']:.2f}（程序提醒）\n保护单 {sym} {st['protect_etf']:.2f}" if st else "")
         bark(f"{sym} 止盈价 {etf_t:.2f}",
-             f"{und} 到 {u_target:g} 时（{lev_text(lev)}）\n基准昨收 {und} {d['u_prev']:.2f} / {sym} {d['etf_prev']:.2f}")
-        log(f"{sym} 止盈价 {etf_t:.2f}（{und} 目标 {u_target:g}），开始盯价")
+             f"{und} 到 {u_target:g} 时（{lev_text(lev)}）{extra}")
+        log(f"{sym} 止盈价 {etf_t:.2f}（{und} 目标 {u_target:g}），开始盯价"
+            + (f"；计划入场 {st['plan']:.2f}（{'开盘' if st['basis'] == 'open' else '买入价'}），"
+               f"止损 {und} {st['u']:.2f}，保护单 {sym} {st['protect_etf']:.2f}" if st else ""))
+
+    # ----- 菜单栏“修改最新目标价”的结果 -----
+    def show_set_done(self, d: dict):
+        f = self.new_window(f"{d['sym']} 新止盈价", sound=False)
+        self.label(f, f"{d['sym']} 止盈价  {d['etf_target']:.2f}", 18, bold=True)
+        self.label(f, f"{d['und']} 到 {d['u_target']:g} 时 · 已复制", 11, color="gray")
+        a = float(d.get("adj") or 1.0)
+        if abs(a - 1) >= 0.001:
+            self.label(f, f"理论 {d['theo']:.2f}，按实时偏差 {(a - 1) * 100:+.1f}% 修正", 11, color="gray")
+        if d.get("problem"):
+            self.label(f, "⚠️ " + d["problem"], 11, color="#d33")
+        self.copy(f"{d['etf_target']:.2f}")
+        btns = ttk.Frame(f)
+        btns.pack(fill="x", pady=(6, 0))
+        ttk.Button(btns, text="关闭", command=self.close).pack(side="left")
+        self.win.bind("<Return>", lambda _: self.close())
+        self.win.bind("<Escape>", lambda _: self.close())
 
     # ----- 换算结果不合理：提示并让我改 -----
     def show_bad_input(self, d: dict, problem: str):
@@ -1619,6 +1904,9 @@ def main():
         except (IndexError, ValueError):
             print("用法：python3 target_alert.py --demo SNDQ 80")
             return
+    if "--demo-stop" in args:
+        i = args.index("--demo-stop")
+        demo = ("stop", args[i + 1].upper() if i + 1 < len(args) else "SNDQ")
     if not cfg("bark_url", ""):
         log("提示：config.json 里没有 bark_url，手机收不到推送")
 
